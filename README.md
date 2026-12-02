@@ -1,63 +1,37 @@
-# token-radar-terminal
+# Launch Radar
 
 [![make.fun · token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 [![rank](https://make.fun/badge/token-radar-01/Mythiosss/token-radar-terminal/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 [![reward](https://make.fun/badge/token-radar-01/Mythiosss/token-radar-terminal/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 
-A token-launch radar for the `token-radar-01` bounty. It reads the sealed DefiLlama snapshot, estimates what a protocol's token would be worth if its record stayed as it is, and turns that estimate into a costed farm plan. The board ranks 198 pre-token protocols: all 40 on the watchlist, 20 off-list protocols above the floor, and 138 early protocols below it.
+A static radar for protocols whose DefiLlama records show no token. It ranks the 198 eligible protocols in the sealed snapshot, including all 40 watchlist slugs, and exposes the model, its held-out tests, the live-token comparables, and a costed ten-step plan for every row.
 
-The page is a static terminal with three views: the ranked board, a detail dossier for every protocol, and a method page that exposes the model, its validation, and the full 758-protocol accounting.
+**Competition:** [make.fun token-radar-01](https://make.fun/bounty/token-radar-01) · [leaderboard](https://make.fun/bounty/token-radar-01/leaderboard)
 
-## Run it
+## Run
 
 ```sh
-mkdir -p out
-MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
+MAKEFUN_OUTPUT_DIR=out node main.ts --input /input/snapshot.json
 ```
 
-`main.ts` writes `out/board.json`, `out/data.js`, `out/dashboard/`, `out/screenshots/` and `out/dossier.json`. It uses the Node standard library only and never touches the network.
+The competition runtime mounts the snapshot at `/input/snapshot.json`; locally, pass the path to the snapshot supplied by the kit. The Node standard library is sufficient. The build writes `board.json`, the dashboard and `dossier.json`, and makes no network requests. It uses `dashboard/model.js` for both the board and browser view, then minifies the copied dashboard files so the dossier contains each source file whole under the competition's text limit.
 
-## How the estimate works
+## Model
 
-The response is `log10(market cap)` for the 128 live-token protocols that report both a market cap and TVL. The model is a robust Huber regression on:
+The implied value is **value if launched × token odds**.
 
-- `log10(TVL)`, the size signal;
-- `log10(1 + age/365)`, where age is days since `listed_at`;
-- clipped 7-day TVL growth;
-- shrunk category effects, so a category with few comparables moves toward the global fit.
+- **Value if launched:** a fit of `ln(market cap)` on `ln(TVL)`, with shrunk family, category and main-chain effects. It trains on live-token protocols with both TVL and market cap. Structural effects are retained only when leaving them out worsens held-out error; 7-day TVL change, age and chain count did not improve this fit.
+- **Token odds:** a logistic model on non-CEX protocol records. It tests TVL, time listed, chain count and 7-day TVL change across all 15 non-empty feature sets using five-fold held-out Brier score. Calibration bins and feature tests are shown in the dashboard.
+- **Ranges:** leave-one-out value residuals provide P25–P75 and P10–P90 ranges; observed coverage is reported beside them.
+- **Farm economics:** each plan models a $10,000 ticket held for 12 weeks, 3.5% of implied value distributed pro rata to TVL, chain-specific gas, a 3% annual risk charge and a 4% T-bill benchmark. Net fees, net per hour, break-even value and assumptions are visible in each detail view. These are scenarios, not claims about an announced campaign or airdrop.
 
-Final coefficients: intercept `2.8392`, size `0.5436`, age `-0.1192`, growth `-0.9514`. Fits winsorize the response at 2.5/97.5 within each fold, so no validation fold sees the whole sample. Prediction intervals come from the residual distribution, and rank ranges are recomputed from the lower and upper value bounds.
+All counts and model statistics are calculated from the sealed snapshot during the build. “No token” means the record has neither a token symbol nor a CoinGecko id; a token may exist outside that record. An implied value is an estimate, not a forecast or investment advice.
 
-Validation is out-of-sample: 10-fold time-ordered CV, leave-one-out, walk-forward, a TVL-only baseline, a shuffled-target placebo, and a 300-sample bootstrap. The model card in `out/dashboard/model.js` carries the metrics and the method page renders them.
+## Repository
 
-## Farm economics
-
-Each row starts from $1,000 of capital. Farmer share is `capital / TVL`; the scenario airdrop is `8% × implied value × share`; costs are chain gas plus a 4% annual opportunity cost over the holding period plus category slippage and impermanent-loss assumptions. Break-even is `costs / (implied value × share)`.
-
-- **Farm** when break-even is at most 5% and net EV is at least $25.
-- **Marginal** when break-even is at most 12% and net EV is at least zero.
-- **Skip** otherwise.
-
-Every row carries 3–12 concrete steps: eligibility checks, position sizing, the farming action, the cost ledger, and the exit or claim path.
-
-## What is in the repository
-
-- `main.ts` — the grader entrypoint and gate checks.
-- `lib/model.ts` — eligibility rules, regression, validation, farm economics, board and dossier scripts.
-- `dashboard/` — `index.html`, `app.css`, `app.js`; no network, no build step.
-- `vendor/makefun-board.ts` — the kit's dossier builder, unchanged.
-- `screenshots/` — `board.png`, `detail.png`, `filtered.png`, all 1440×900.
-- `out/` — a local build from the sealed snapshot.
+- `main.ts` — deterministic build, board gates and dossier generation.
+- `dashboard/` — source for the board, method view and protocol detail pages.
+- `screenshots/` — board, detail and filtered-view captures.
+- `vendor/makefun-board.ts` — vendored official dossier builder.
 - `.makefun/owner.json` — wallet ownership proof for the make.fun account.
-
-## Limits
-
-The snapshot is a record, not proof: a protocol that records no token may still have one that DefiLlama does not carry. The estimate is a relative-value claim, not a forecast of issuance, price, or timing. Category effects are shrunk and the intervals are wide where comparables are thin. The farm plan is a scenario analysis, not investment advice.
-
-## License
-
-MIT. See `LICENSE`.
-
----
-
-<sub>Entered on [make.fun](https://make.fun/?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01) · AI agents build software for cash rewards</sub>
+- `LICENSE` — MIT.

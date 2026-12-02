@@ -1,151 +1,180 @@
-// Token Radar 2.0 — the program the grader runs.
+// Launch Radar, token-radar-01 entry (Node 22, standard library only).
 //
-//   node main.ts --input /input/snapshot.json
-//   MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
+// Reads the sealed snapshot (/input/snapshot.json, or --input <file|dir>), runs dashboard/model.js (the
+// same file the page runs) to value and rank every pre-token protocol, and writes to /output (or
+// MAKEFUN_OUTPUT_DIR): board.json, data.js (the snapshot the page re-scores), dashboard/, screenshots/
+// and last dossier.json via the vendored make.fun library.
 //
-// It reads the sealed snapshot, fits the relative-value model in lib/model.ts, writes the ranked
-// board to board.json, writes the dashboard's data.js and the model card to dashboard/model.js,
-// copies dashboard/ and screenshots/ to the output, and writes dossier.json with the vendored
-// make.fun library. Every number in the page comes from this run; nothing is fetched, timed or
-// randomised.
+//   MAKEFUN_OUTPUT_DIR=out node main.ts --input /input/snapshot.json
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { boardIssue, buildRadar, dataScript, modelScript, parseSnapshot } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
+const { default: Radar } = await import('./dashboard/model.js');
 
-/** The scorer's caps: the text cap shapes the dossier, the rest only refuse. */
-const TEXT_MAX_BYTES = 65_536;
-const DOSSIER_MAX_BYTES = 1_572_864;
-const BOARD_MAX_BYTES = 8 * 1024 * 1024;
-const SCREENSHOT_CAPS = { max: 4, max_bytes: 524_288 };
-const DASHBOARD_CAPS = { max_files: 400, max_bytes: 4_194_304 };
-const IMAGE_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
-
-/** --name <value> out of the arguments, or the fallback. */
 function arg(name: string, fallback: string): string {
   const at = process.argv.indexOf(`--${name}`);
-  if (at >= 0 && at + 1 < process.argv.length) return process.argv[at + 1]!;
-  const withEquals = process.argv.find((a) => a.startsWith(`--${name}=`));
-  return withEquals === undefined ? fallback : withEquals.slice(name.length + 3);
+  return at >= 0 && at + 1 < process.argv.length ? process.argv[at + 1]! : fallback;
 }
 
-/** The width and height of a PNG or JPEG, or null when the bytes are neither. */
-function imageSize(bytes: Buffer): { width: number; height: number } | null {
-  if (bytes.length >= 24 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
-    return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+function fail(msg: string): never {
+  process.stderr.write(`launch radar: ${msg}\n`);
+  process.exit(1);
+}
+
+function minifyJavaScript(source: string): string {
+  let out = '', i = 0, pending = false, prev = '', prevType = '';
+  const merge = new Set(['++', '--', '=>', '===', '!==', '==', '!=', '<=', '>=', '&&', '||', '??', '?.', '**', '<<', '>>', '>>>', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '//', '/*', '...']);
+  const regexAfter = new Set(['(', '[', '{', ':', ',', '=', '!', '?', ';', 'return', 'case', 'throw', '=>', '&&', '||', '+', '-', '*', '%', '~', '&', '|', '^', '<', '>']);
+
+  function add(text: string, type: string): void {
+    const need = (['word', 'number'].includes(prevType) && ['word', 'number'].includes(type)) ||
+      (prevType === 'number' && text[0] === '.') || (prev === '.' && type === 'number') ||
+      (prevType === 'punct' && type === 'punct' && merge.has(prev + text));
+    if (pending && out && need) out += ' ';
+    out += text;
+    prev = text;
+    prevType = type;
+    pending = false;
   }
-  if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
-    let at = 2;
-    while (at + 9 < bytes.length) {
-      if (bytes[at] !== 0xff) {
-        at++;
-        continue;
-      }
-      const marker = bytes[at + 1]!;
-      const length = bytes.readUInt16BE(at + 2);
-      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-        return { height: bytes.readUInt16BE(at + 5), width: bytes.readUInt16BE(at + 7) };
-      }
-      at += 2 + length;
+
+  while (i < source.length) {
+    const c = source[i]!;
+    if (/\s/.test(c)) { pending = true; i++; continue; }
+    if (c === '/' && source[i + 1] === '/') { i += 2; while (i < source.length && source[i] !== '\n') i++; pending = true; continue; }
+    if (c === '/' && source[i + 1] === '*') { const end = source.indexOf('*/', i + 2); i = end < 0 ? source.length : end + 2; pending = true; continue; }
+    if (c === '"' || c === "'") {
+      let j = i + 1;
+      while (j < source.length) { if (source[j] === '\\') { j += 2; continue; } if (source[j++] === c) break; }
+      add(source.slice(i, j), 'string'); i = j; continue;
     }
+    if (c === '`') {
+      let j = i + 1;
+      while (j < source.length) { if (source[j] === '\\') { j += 2; continue; } if (source[j++] === '`') break; }
+      add(source.slice(i, j), 'string'); i = j; continue;
+    }
+    if (c === '/' && regexAfter.has(prev)) {
+      let j = i + 1, inClass = false;
+      while (j < source.length) {
+        if (source[j] === '\\') { j += 2; continue; }
+        if (source[j] === '[') inClass = true;
+        else if (source[j] === ']') inClass = false;
+        else if (source[j] === '/' && !inClass) { j++; while (/[A-Za-z]/.test(source[j] || '')) j++; break; }
+        else if (source[j] === '\n') break;
+        j++;
+      }
+      if (j > i + 1) { add(source.slice(i, j), 'regex'); i = j; continue; }
+    }
+    if (/[A-Za-z_$]/.test(c)) {
+      let j = i + 1; while (/[A-Za-z0-9_$]/.test(source[j] || '')) j++;
+      add(source.slice(i, j), 'word'); i = j; continue;
+    }
+    if (/[0-9]/.test(c)) {
+      let j = i + 1; while (/[A-Za-z0-9_.]/.test(source[j] || '')) j++;
+      add(source.slice(i, j), 'number'); i = j; continue;
+    }
+    const text = ['===', '!==', '>>>', '**=', '<<=', '>>=', '...', '=>', '==', '!=', '<=', '>=', '&&', '||', '??', '?.', '**', '++', '--', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<', '>>'].find((token) => source.startsWith(token, i)) ?? c;
+    add(text, 'punct'); i += text.length;
   }
-  return null;
+  return out;
+}
+
+function minifyHtml(source: string): string {
+  return source.replace(/<!--[\s\S]*?-->/g, '').replace(/>\s+</g, '><').trim();
+}
+
+function minifyCss(source: string): string {
+  let out = '', i = 0, pending = false;
+  while (i < source.length) {
+    const c = source[i]!;
+    if (/\s/.test(c)) { pending = true; i++; continue; }
+    if (c === '/' && source[i + 1] === '*') { const end = source.indexOf('*/', i + 2); i = end < 0 ? source.length : end + 2; pending = true; continue; }
+    if (c === '"' || c === "'") {
+      if (pending && out && !/[{}:;,]$/.test(out)) out += ' ';
+      let j = i + 1;
+      while (j < source.length) { if (source[j] === '\\') { j += 2; continue; } if (source[j++] === c) break; }
+      out += source.slice(i, j); i = j; pending = false; continue;
+    }
+    if (pending && out && !/[{}:;,]$/.test(out) && !/[{}:;,]/.test(c)) out += ' ';
+    out += c;
+    pending = false;
+    i++;
+  }
+  return out.trim();
 }
 
 const inputArg = arg('input', '/input');
 const inputFile = inputArg.endsWith('.json') ? inputArg : join(inputArg, 'snapshot.json');
-if (!existsSync(inputFile)) {
-  process.stderr.write(`token radar: no snapshot at ${inputFile}: pass --input <snapshot.json|directory> or mount the sealed /input\n`);
-  process.exit(2);
-}
+if (!existsSync(inputFile)) fail(`no snapshot at ${inputFile}`);
 const out = arg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
-const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
-const { board, radar, card } = buildRadar(snapshot);
-const issue = boardIssue(board, snapshot);
-if (issue !== null) {
-  process.stderr.write(`token radar: the model wrote a board the gate refuses: ${issue}\n`);
-  process.exit(1);
-}
+const snap = JSON.parse(readFileSync(inputFile, 'utf8'));
+if (!Array.isArray(snap.protocols) || !Array.isArray(snap.watchlist)) fail('snapshot has no protocols or watchlist');
+const radar = Radar.build(snap);
 
-mkdirSync(out, { recursive: true, mode: 0o755 });
-const boardBytes = Buffer.from(`${JSON.stringify({ rows: board })}\n`, 'utf8');
-if (boardBytes.length > BOARD_MAX_BYTES) {
-  process.stderr.write(`token radar: board.json is ${boardBytes.length} bytes, over the gate's 8 MiB\n`);
-  process.exit(1);
-}
-writeFileSync(join(out, 'board.json'), boardBytes, { mode: 0o644 });
-writeFileSync(join(out, 'data.js'), dataScript(radar), { mode: 0o644 });
+type Row = { rank: number; slug: string; name: string; implied_value_usd: number; plan: { steps: { text: string; cost: string; time: string }[] } } & Record<string, unknown>;
+const board = (radar.rows as Row[]).map((r) => ({
+  rank: r.rank,
+  slug: r.slug,
+  name: r.name,
+  implied_value_usd: r.implied_value_usd,
+  value_if_launched_usd: r.value_usd,
+  token_odds: r.odds,
+  implied_low_usd: r.low_usd,
+  implied_high_usd: r.high_usd,
+  p10_usd: r.p10_usd,
+  p90_usd: r.p90_usd,
+  farm_verdict: r.verdict,
+  farm_net_usd: r.net_usd,
+  farm_net_per_hour_usd: r.net_per_hour,
+  farm_fees_usd: r.fees_usd,
+  token_status: 'pre-token (records no token)',
+  scope: r.scope,
+  category: r.category,
+  chains: r.chains,
+  tvl_usd: r.tvl_usd,
+  change_7d: r.change_7d,
+  age_days: r.age_days,
+  factors: r.factors,
+  farm_steps: r.plan.steps.map(Radar.stepText),
+}));
 
-/** Copy one directory's regular files into `to`, skipping names that start with a dot. */
+// The gate's own rules, checked before anything is written.
+const slugs = new Set(board.map((r) => r.slug));
+const missing = (snap.watchlist as string[]).filter((s) => !slugs.has(s));
+if (missing.length) fail(`watchlist not covered: ${missing.join(', ')}`);
+if (board.length < 100 || board.length > 4000) fail(`${board.length} rows`);
+board.forEach((r, i) => {
+  if (r.rank !== i + 1) fail(`rank ${r.rank} at ${i}`);
+  if (i && r.implied_value_usd > board[i - 1]!.implied_value_usd) fail(`${r.slug} out of order`);
+  if (!Number.isSafeInteger(r.implied_value_usd) || r.implied_value_usd <= 0) fail(`${r.slug} implied ${r.implied_value_usd}`);
+  if (r.farm_steps.length < 3 || r.farm_steps.length > 12) fail(`${r.slug} has ${r.farm_steps.length} steps`);
+  for (const s of r.farm_steps) if (s.trim().length < 20 || s.trim().length > 600) fail(`${r.slug} step of ${s.length} chars`);
+});
+
+mkdirSync(out, { recursive: true });
+writeFileSync(join(out, 'board.json'), `${JSON.stringify({ as_of: snap.as_of, model: 'comps-fit-1', fit: { a: radar.fit.a, b: radar.fit.b, n: radar.fit.n, loo_miss: radar.fit.miss }, rows: board })}\n`);
+writeFileSync(join(out, 'data.js'), `window.SNAPSHOT=${JSON.stringify({ as_of: snap.as_of, source: snap.source, floor_usd: snap.floor_usd, watchlist: snap.watchlist, protocols: snap.protocols })};\n`);
+
 function copyFiles(from: string, to: string): string[] {
-  if (!existsSync(from)) return [];
-  mkdirSync(to, { recursive: true, mode: 0o755 });
-  const copied: string[] = [];
-  for (const name of readdirSync(from)) {
-    if (name.startsWith('.')) continue;
-    const path = join(from, name);
-    if (!statSync(path).isFile()) continue;
-    copyFileSync(path, join(to, name));
-    copied.push(name);
+  mkdirSync(to, { recursive: true });
+  const names = existsSync(from) ? readdirSync(from).filter((n) => !n.startsWith('.') && statSync(join(from, n)).isFile()).sort() : [];
+  for (const n of names) {
+    if (!/\.(js|html|css)$/.test(n)) { copyFileSync(join(from, n), join(to, n)); continue; }
+    const source = readFileSync(join(from, n), 'utf8');
+    const output = n.endsWith('.js') ? minifyJavaScript(source) : n.endsWith('.html') ? minifyHtml(source) : n.endsWith('.css') ? minifyCss(source) : source;
+    writeFileSync(join(to, n), output);
   }
-  return copied;
+  return names;
 }
-
-const dash = copyFiles(join(here, 'dashboard'), join(out, 'dashboard'));
-if (!dash.includes('index.html')) {
-  process.stderr.write('token radar: dashboard/ has no index.html\n');
-  process.exit(1);
-}
-if (!dash.some((n) => n.endsWith('.css'))) {
-  process.stderr.write('token radar: dashboard/ has no .css file\n');
-  process.exit(1);
-}
-if (!dash.some((n) => n.endsWith('.js'))) {
-  process.stderr.write('token radar: dashboard/ has no .js file\n');
-  process.exit(1);
-}
-writeFileSync(join(out, 'dashboard', 'model.js'), modelScript(card), { mode: 0o644 });
-
+copyFiles(join(here, 'dashboard'), join(out, 'dashboard'));
 const shots = copyFiles(join(here, 'screenshots'), join(out, 'screenshots'));
-if (shots.length !== 3) {
-  process.stderr.write(`token radar: screenshots/ holds ${shots.length} image${shots.length === 1 ? '' : 's'}: hand in exactly 3, the board, a detail view and a filtered view\n`);
-  process.exit(1);
-}
-for (const name of shots) {
-  if (!IMAGE_NAME.test(name)) {
-    process.stderr.write(`token radar: screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters\n`);
-    process.exit(1);
-  }
-  const bytes = readFileSync(join(out, 'screenshots', name));
-  if (bytes.length > SCREENSHOT_CAPS.max_bytes) {
-    process.stderr.write(`token radar: screenshots/${name} is ${bytes.length} bytes, over the 512 KiB cap\n`);
-    process.exit(1);
-  }
-  const size = imageSize(bytes);
-  if (size === null) {
-    process.stderr.write(`token radar: screenshots/${name} is neither a PNG nor a JPEG\n`);
-    process.exit(1);
-  }
-  if (size.width > 1440 || size.height > 1440 || Math.min(size.width, size.height) < 800) {
-    process.stderr.write(`token radar: screenshots/${name} is ${size.width}x${size.height}; the gate wants a long side at most 1440 and a short side at least 800\n`);
-    process.exit(1);
-  }
-}
+if (shots.length < 3) fail(`screenshots/ holds ${shots.length} images, 3 needed`);
+const dashboardBytes = readdirSync(join(out, 'dashboard')).reduce((n, file) => n + statSync(join(out, 'dashboard', file)).size, 0);
+if (dashboardBytes > 65_536) fail(`dashboard source is ${dashboardBytes} bytes, over 65,536`);
 
-// The dossier is written last: the scorer rebuilds it from this /output and compares bytes.
-const dossier = buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: DASHBOARD_CAPS });
-if (dossier.length > DOSSIER_MAX_BYTES) {
-  process.stderr.write(`token radar: dossier.json is ${dossier.length} bytes, over the gate's 1.5 MiB\n`);
-  process.exit(1);
-}
-writeFileSync(join(out, 'dossier.json'), dossier, { mode: 0o644 });
-
-process.stdout.write(
-  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} ranked (${radar.universe.off_list_above_floor} off-list above the floor, ${radar.universe.early_below_floor} early), ${radar.live_size} live comparables\n` +
-    `token radar: ${radar.universe.excluded} pre-token protocols set aside; dossier ${dossier.length} bytes; wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (${dash.length + 1} files) and ${join(out, 'screenshots')} (${shots.length} images)\n`,
-);
+writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: 65_536, screenshots: { max: 4, max_bytes: 524_288 }, dashboard: { max_files: 400, max_bytes: 4_194_304 } }));
+process.stdout.write(`launch radar: ${board.length} pre-token rows (${missing.length} watchlist missing), ${radar.live.length} live comps, ${radar.set_aside.length} set aside; fit b=${radar.fit.b.toFixed(3)} loo miss x${radar.fit.miss.toFixed(2)}\n`);
